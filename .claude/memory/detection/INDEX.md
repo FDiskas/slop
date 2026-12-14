@@ -1,0 +1,1 @@
+- [detector-model-repos](detector-model-repos.md) — use buildborderless CF repo (onnx-community copy broken); SMOGY is CC BY-NC. tags: models, onnx, licence

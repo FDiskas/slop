@@ -8,3 +8,7 @@ env = "BUN_PUBLIC_*"
 [lint.rules]
 # "no-console" = "warn"
 # "eqeqeq" = ["error", "smart"]
+
+[test]
+preload = ["./tests/setup-dom.ts", "./tests/setup-testing-library.ts"]
+root = "./tests"

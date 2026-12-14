@@ -1,0 +1,15 @@
+# Only what the build needs goes into the Docker context.
+node_modules
+dist
+coverage
+.git
+.github
+.devcontainer
+.vscode
+.idea
+.claude
+*.log
+.env
+.env.*
+Dockerfile
+.dockerignore

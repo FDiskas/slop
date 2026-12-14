@@ -1,0 +1,1 @@
+- [dokploy-docker](dokploy-docker.md) — Dokploy Dockerfile deploy on 8080, verify gate, headers kept in sync, nginx gotchas. tags: dokploy, nginx, csp, healthz

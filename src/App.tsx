@@ -1,47 +1,33 @@
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card";
-import { APITester } from "./APITester";
-import "./index.css";
+import { AnalysisView } from '@/components/detector/AnalysisView';
+import { Landing } from '@/components/landing/Landing';
+import { SiteFooter } from '@/components/layout/SiteFooter';
+import { SiteHeader } from '@/components/layout/SiteHeader';
+import { Toaster } from '@/components/ui/sonner';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { isPending } from '@/lib/analysis/state';
+import { type AnalysisDeps, defaultAnalysisDeps, useImageAnalysis } from '@/lib/analysis/use-image-analysis';
+import { useLaunchQueue, useOfflinePreparation, useOnlineStatus, useServiceWorker } from '@/pwa/use-pwa';
 
-import logo from "./logo.svg";
-import reactLogo from "./react.svg";
+export function App({ deps = defaultAnalysisDeps }: { deps?: AnalysisDeps }) {
+  const { state, downloads, analyze, reset } = useImageAnalysis(deps);
+  const online = useOnlineStatus();
+  const { offlineReady } = useServiceWorker({ busy: state ? isPending(state) : false });
+  const offline = useOfflinePreparation();
+  useLaunchQueue(analyze);
 
-export function App() {
   return (
-    <div className="container mx-auto p-8 text-center relative z-10">
-      <div className="flex justify-center items-center gap-8 mb-8">
-        <img
-          src={logo}
-          alt="Bun Logo"
-          className="h-36 p-6 transition-all duration-300 hover:drop-shadow-[0_0_2em_#646cffaa] scale-120"
-        />
-        <img
-          src={reactLogo}
-          alt="React Logo"
-          className="h-36 p-6 transition-all duration-300 hover:drop-shadow-[0_0_2em_#61dafbaa] [animation:spin_20s_linear_infinite]"
-        />
+    <TooltipProvider>
+      <div className="mx-auto flex min-h-screen max-w-6xl flex-col px-4 py-6 sm:px-6 lg:py-10">
+        <SiteHeader online={online} offlineReady={offlineReady} onHome={state ? reset : undefined} />
+        {state ? (
+          <AnalysisView state={state} downloads={downloads} onFile={analyze} offline={offline} />
+        ) : (
+          <Landing onFile={analyze} />
+        )}
+        <SiteFooter />
       </div>
-      <Card>
-        <CardHeader className="gap-4">
-          <CardTitle className="text-3xl font-bold">Bun + React</CardTitle>
-          <CardDescription>
-            Edit{" "}
-            <code className="rounded bg-muted px-[0.3rem] py-[0.2rem] font-mono">
-              src/App.tsx
-            </code>{" "}
-            and save to test HMR
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <APITester />
-        </CardContent>
-      </Card>
-    </div>
+      <Toaster position="bottom-center" />
+    </TooltipProvider>
   );
 }
 

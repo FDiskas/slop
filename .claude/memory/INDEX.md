@@ -1,0 +1,4 @@
+- [deploy/](deploy/INDEX.md) — Docker/nginx/Dokploy production setup and its gotchas. tags: docker, nginx, dokploy, headers, csp
+- [detection/](detection/INDEX.md) — AI-image detector models: which repos work, licences, accuracy. tags: models, onnx, huggingface, smogy
+- [tooling/](tooling/INDEX.md) — Bun scripts and test-setup gotchas. tags: bun, scripts, tests, happy-dom
+- [dev-environment/](dev-environment/INDEX.md) — limits of the devcontainer. tags: devcontainer, disk, browser, docker

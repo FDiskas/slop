@@ -1,0 +1,1 @@
+- [devcontainer-limits](devcontainer-limits.md) — no Docker/nginx/browser; disk nearly full, check `df` before big downloads. tags: devcontainer, disk
