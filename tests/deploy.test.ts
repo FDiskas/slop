@@ -86,6 +86,13 @@ describe('Dockerfile', () => {
     for (const entry of ['node_modules', 'dist', '.git', '.env']) expect(ignored).toContain(entry);
   });
 
+  test('the build context keeps the files these tests read (verify runs inside the image)', async () => {
+    const ignored = (await read('.dockerignore')).split('\n').map((line) => line.trim());
+    for (const file of ['Dockerfile', '.dockerignore', 'nginx.conf', 'nginx-security-headers.conf', 'package.json']) {
+      expect(ignored).not.toContain(file);
+    }
+  });
+
   test('the verify script runs types, lint and tests', async () => {
     const pkg = JSON.parse(await read('package.json'));
     expect(pkg.scripts.verify).toBe('bun check && biome check . && bun test');
