@@ -75,9 +75,9 @@ export function analysisReducer(state: AnalysisState | null, action: AnalysisAct
 // ---------- Selectors ----------
 
 export function selectModelResults(state: AnalysisState): ModelResult[] {
-  return MODELS.flatMap((m) => {
-    const s = state.models[m.id];
-    return s?.pAI == null ? [] : [{ id: m.id, pAI: s.pAI, ms: s.ms ?? 0 }];
+  return MODELS.flatMap((model) => {
+    const result = state.models[model.id];
+    return result?.pAI == null ? [] : [{ id: model.id, pAI: result.pAI, ms: result.ms ?? 0 }];
   });
 }
 
@@ -106,8 +106,8 @@ export function selectStage(state: AnalysisState): string | undefined {
 /** The model currently being downloaded or run, if any. */
 export function selectActiveModel(state: AnalysisState): string | undefined {
   if (state.workerDone) return undefined;
-  return MODELS.find((m) => {
-    const s = state.models[m.id];
-    return s?.pAI == null && !s?.error;
+  return MODELS.find((model) => {
+    const result = state.models[model.id];
+    return result?.pAI == null && !result?.error;
   })?.id;
 }

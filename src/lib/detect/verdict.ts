@@ -9,6 +9,10 @@ const CAPTURE_OVERRIDE = 0.8;
 const CAPTURE_CEILING = 0.1;
 /** Real camera EXIF is moderate evidence (it can be copied or forged). */
 const CAMERA_EXIF_FACTOR = 0.85;
+/** Share of the detector mean in the ensemble score; the rest is the most confident detector. */
+const MEAN_WEIGHT = 0.5;
+/** Disagreement needs at least two detectors. */
+const MIN_DETECTORS_TO_DISAGREE = 2;
 /** Detector spread above which they are said to disagree. */
 const DISAGREEMENT = 0.6;
 
@@ -25,22 +29,22 @@ export interface VerdictInput {
  */
 export function ensembleScore(results: readonly ModelResult[]): number | undefined {
   if (!results.length) return undefined;
-  const ps = results.map((r) => r.pAI);
-  const mean = ps.reduce((a, b) => a + b, 0) / ps.length;
-  return 0.5 * mean + 0.5 * Math.max(...ps);
+  const scores = results.map((result) => result.pAI);
+  const mean = scores.reduce((a, b) => a + b, 0) / scores.length;
+  return MEAN_WEIGHT * mean + (1 - MEAN_WEIGHT) * Math.max(...scores);
 }
 
 export function detectorsDisagree(results: readonly ModelResult[]): boolean {
-  if (results.length < 2) return false;
-  const ps = results.map((r) => r.pAI);
-  return Math.max(...ps) - Math.min(...ps) > DISAGREEMENT;
+  if (results.length < MIN_DETECTORS_TO_DISAGREE) return false;
+  const scores = results.map((result) => result.pAI);
+  return Math.max(...scores) - Math.min(...scores) > DISAGREEMENT;
 }
 
 export function allSignals({ metadata, c2pa }: Pick<VerdictInput, 'metadata' | 'c2pa'>): Signal[] {
   return [...(c2pa?.signals ?? []), ...(metadata?.signals ?? [])];
 }
 
-const isDecisive = (s: Signal) => s.strength === 'conclusive' || s.strength === 'strong';
+const isDecisive = (signal: Signal) => signal.strength === 'conclusive' || signal.strength === 'strong';
 const percent = (x: number) => `${Math.round(x * 100)}%`;
 
 const COPY: Record<VerdictKind, { title: string; summary: string }> = {
@@ -74,8 +78,16 @@ const COPY: Record<VerdictKind, { title: string; summary: string }> = {
   },
 };
 
-function make(kind: VerdictKind, score: number, modelScore: number | undefined, reasons: string[], summary?: string) {
-  return { kind, ...COPY[kind], ...(summary ? { summary } : {}), score, modelScore, reasons } satisfies Verdict;
+interface VerdictDetails {
+  score: number;
+  modelScore?: number;
+  reasons: string[];
+  /** Replaces the standard summary of the verdict kind. */
+  summary?: string;
+}
+
+function verdictOf(kind: VerdictKind, { summary, ...details }: VerdictDetails): Verdict {
+  return { kind, ...COPY[kind], ...(summary ? { summary } : {}), ...details };
 }
 
 export function bandFor(score: number): VerdictKind {
@@ -85,60 +97,99 @@ export function bandFor(score: number): VerdictKind {
   return 'likely-real';
 }
 
-/** Turns provenance signals and detector scores into one explained verdict. */
-export function computeVerdict(input: VerdictInput): Verdict {
-  const signals = allSignals(input);
+/** Everything the verdict rules look at, derived once. */
+interface Evidence {
+  signals: Signal[];
+  modelScore?: number;
+  disagree: boolean;
+  /** "Neural detectors: …" line, when the detectors ran. */
+  detectorReasons: string[];
+}
+
+function gatherEvidence(input: VerdictInput): Evidence {
   const modelScore = ensembleScore(input.models);
   const disagree = detectorsDisagree(input.models);
-  const detectorReason =
+  const detectorReasons =
     modelScore == null
       ? []
       : [`Neural detectors: ${percent(modelScore)} AI likelihood${disagree ? ' (detectors disagree)' : ''}.`];
-  const ms = modelScore ?? 0.5;
+  return { signals: allSignals(input), modelScore, disagree, detectorReasons };
+}
 
-  // 1. The file declares itself AI-generated.
-  const declaredAi = signals.filter((s) => s.direction === 'ai' && isDecisive(s));
-  if (declaredAi.length) {
-    const reasons = [...declaredAi.slice(0, 3).map((s) => s.title), ...detectorReason];
-    return make('ai-declared', Math.max(DECLARED_FLOOR.generated, ms), modelScore, reasons);
-  }
+/** Score used by the provenance rules when the detectors did not run. */
+const UNKNOWN_SCORE = 0.5;
+const MAX_LISTED_REASONS = 3;
 
-  // 2. The file declares AI editing / compositing.
-  const declaredEdit = signals.filter((s) => s.direction === 'ai-edit' && isDecisive(s));
-  if (declaredEdit.length) {
-    const reasons = [...declaredEdit.slice(0, 3).map((s) => s.title), ...detectorReason];
-    return make('ai-edited', Math.max(DECLARED_FLOOR.edited, ms), modelScore, reasons);
-  }
+type Rule = (evidence: Evidence) => Verdict | undefined;
 
-  // 3. A validly signed camera capture the detectors don't strongly contradict.
-  const capture = signals.find((s) => s.source === 'c2pa' && s.direction === 'real' && s.strength === 'strong');
-  if (capture && ms < CAPTURE_OVERRIDE) {
-    return make('verified-capture', Math.min(ms, CAPTURE_CEILING), modelScore, [capture.title, ...detectorReason]);
-  }
+/** A declaration in the file's metadata (AI generation or AI editing) decides the verdict. */
+function declaredRule(direction: 'ai' | 'ai-edit', kind: VerdictKind, floor: number): Rule {
+  return ({ signals, modelScore, detectorReasons }) => {
+    const declared = signals.filter((s) => s.direction === direction && isDecisive(s));
+    if (!declared.length) return undefined;
+    return verdictOf(kind, {
+      score: Math.max(floor, modelScore ?? UNKNOWN_SCORE),
+      modelScore,
+      reasons: [...declared.slice(0, MAX_LISTED_REASONS).map((s) => s.title), ...detectorReasons],
+    });
+  };
+}
 
-  // 4. Nothing to go on.
-  if (modelScore == null) {
-    return {
-      kind: 'uncertain',
-      title: 'Not enough evidence',
-      summary: 'No provenance metadata was found and the neural detectors did not run.',
-      score: 0.5,
-      reasons: [],
-    };
-  }
+const isSignedCapture = (s: Signal) => s.source === 'c2pa' && s.direction === 'real' && s.strength === 'strong';
 
-  // 5. Detector ensemble, nudged by camera EXIF.
-  const reasons = [...detectorReason];
-  let score = modelScore;
+/** A validly signed camera capture the detectors don't strongly contradict. */
+const verifiedCaptureRule: Rule = ({ signals, modelScore, detectorReasons }) => {
+  const capture = signals.find(isSignedCapture);
+  const score = modelScore ?? UNKNOWN_SCORE;
+  if (!capture || score >= CAPTURE_OVERRIDE) return undefined;
+  return verdictOf('verified-capture', {
+    score: Math.min(score, CAPTURE_CEILING),
+    modelScore,
+    reasons: [capture.title, ...detectorReasons],
+  });
+};
+
+const noEvidenceRule: Rule = ({ modelScore }) =>
+  modelScore == null
+    ? {
+        kind: 'uncertain',
+        title: 'Not enough evidence',
+        summary: 'No provenance metadata was found and the neural detectors did not run.',
+        score: UNKNOWN_SCORE,
+        reasons: [],
+      }
+    : undefined;
+
+const DISAGREEMENT_SUMMARY = 'One detector is confident this is AI-generated; the other is not. Treat it with caution.';
+
+/** The detector ensemble, nudged down by real camera EXIF. */
+function detectorVerdict({ signals, modelScore = UNKNOWN_SCORE, disagree, detectorReasons }: Evidence): Verdict {
   const cameraExif = signals.find((s) => s.id === 'camera' && s.strength === 'moderate');
-  if (cameraExif) {
-    score *= CAMERA_EXIF_FACTOR;
-    reasons.push(`${cameraExif.title} — camera EXIF slightly lowers the AI likelihood.`);
-  }
+  const score = cameraExif ? modelScore * CAMERA_EXIF_FACTOR : modelScore;
+  const cameraReason = cameraExif ? [`${cameraExif.title} — camera EXIF slightly lowers the AI likelihood.`] : [];
   const kind = bandFor(score);
-  const summary =
-    kind === 'possibly-ai' && disagree
-      ? 'One detector is confident this is AI-generated; the other is not. Treat it with caution.'
-      : undefined;
-  return make(kind, score, modelScore, reasons, summary);
+  return verdictOf(kind, {
+    score,
+    modelScore,
+    reasons: [...detectorReasons, ...cameraReason],
+    summary: kind === 'possibly-ai' && disagree ? DISAGREEMENT_SUMMARY : undefined,
+  });
+}
+
+/** Provenance rules, strongest first; the first that applies decides. */
+const RULES: readonly Rule[] = [
+  declaredRule('ai', 'ai-declared', DECLARED_FLOOR.generated),
+  declaredRule('ai-edit', 'ai-edited', DECLARED_FLOOR.edited),
+  verifiedCaptureRule,
+  noEvidenceRule,
+];
+
+/** Turns provenance signals and detector scores into one explained verdict. */
+export function computeVerdict(input: VerdictInput): Verdict {
+  const evidence = gatherEvidence(input);
+  for (const rule of RULES) {
+    const verdict = rule(evidence);
+    if (verdict) return verdict;
+  }
+  return detectorVerdict(evidence);
 }

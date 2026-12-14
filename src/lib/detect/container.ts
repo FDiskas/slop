@@ -3,6 +3,9 @@
  * metadata payloads that matter for AI provenance: PNG text chunks (where
  * Stable Diffusion / ComfyUI / NovelAI / Midjourney write prompts), XMP packets,
  * EXIF blocks, JPEG comments and C2PA / JUMBF boxes.
+ *
+ * Each format parser yields findings; `parseContainer` folds them into one
+ * `ContainerInfo`, so no parser mutates shared state.
  */
 
 export type ImageFormat = 'jpeg' | 'png' | 'webp' | 'gif' | 'heif' | 'avif' | 'tiff' | 'bmp' | 'unknown';
@@ -13,56 +16,74 @@ export interface TextChunk {
   chunk: string;
 }
 
-export interface ContainerInfo {
+type PresenceFlag = 'hasExif' | 'hasC2pa' | 'hasIptc' | 'hasIcc';
+
+export interface ContainerInfo extends Record<PresenceFlag, boolean> {
   format: ImageFormat;
   width?: number;
   height?: number;
   textChunks: TextChunk[];
   xmp: string[];
   comments: string[];
-  hasExif: boolean;
-  hasC2pa: boolean;
-  hasIptc: boolean;
-  hasIcc: boolean;
   /** Notable structural facts (e.g. JFIF header, chunk list). */
   notes: string[];
 }
 
+/** One fact read from a container. */
+type Finding =
+  | { kind: 'size'; width: number; height: number }
+  | { kind: 'xmp'; text: string }
+  | { kind: 'text'; chunk: TextChunk }
+  | { kind: 'comment'; text: string }
+  | { kind: 'present'; flag: PresenceFlag }
+  | { kind: 'note'; text: string };
+
 const latin1 = new TextDecoder('latin1');
 const utf8 = new TextDecoder('utf-8');
 
-function ascii(b: Uint8Array, start: number, len: number): string {
-  return latin1.decode(b.subarray(start, Math.min(b.length, start + len)));
+const viewOf = (bytes: Uint8Array) => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+
+function ascii(bytes: Uint8Array, start: number, length: number): string {
+  return latin1.decode(bytes.subarray(start, Math.min(bytes.length, start + length)));
 }
 
-function startsWith(b: Uint8Array, offset: number, s: string): boolean {
-  if (offset + s.length > b.length) return false;
-  for (let i = 0; i < s.length; i++) if (b[offset + i] !== s.charCodeAt(i)) return false;
+function startsWith(bytes: Uint8Array, offset: number, prefix: string): boolean {
+  if (offset + prefix.length > bytes.length) return false;
+  for (let i = 0; i < prefix.length; i++) if (bytes[offset + i] !== prefix.charCodeAt(i)) return false;
   return true;
 }
 
-export function indexOfBytes(hay: Uint8Array, needle: string, from = 0): number {
-  const n0 = needle.charCodeAt(0);
-  const last = hay.length - needle.length;
+export function indexOfBytes(haystack: Uint8Array, needle: string, from = 0): number {
+  const first = needle.charCodeAt(0);
+  const last = haystack.length - needle.length;
   outer: for (let i = from; i <= last; i++) {
-    if (hay[i] !== n0) continue;
-    for (let j = 1; j < needle.length; j++) if (hay[i + j] !== needle.charCodeAt(j)) continue outer;
+    if (haystack[i] !== first) continue;
+    for (let j = 1; j < needle.length; j++) if (haystack[i + j] !== needle.charCodeAt(j)) continue outer;
     return i;
   }
   return -1;
 }
 
-export function detectFormat(b: Uint8Array): ImageFormat {
-  if (b[0] === 0xff && b[1] === 0xd8) return 'jpeg';
-  if (startsWith(b, 0, '\x89PNG\r\n\x1a\n')) return 'png';
-  if (startsWith(b, 0, 'RIFF') && startsWith(b, 8, 'WEBP')) return 'webp';
-  if (startsWith(b, 0, 'GIF8')) return 'gif';
-  if (startsWith(b, 0, 'BM')) return 'bmp';
-  if (startsWith(b, 0, 'II*\0') || startsWith(b, 0, 'MM\0*')) return 'tiff';
-  if (startsWith(b, 4, 'ftyp')) {
-    const brand = ascii(b, 8, 4);
-    if (brand === 'avif' || brand === 'avis') return 'avif';
-    return 'heif';
+export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  let offset = 0;
+  for (const part of parts) {
+    joined.set(part, offset);
+    offset += part.length;
+  }
+  return joined;
+}
+
+export function detectFormat(bytes: Uint8Array): ImageFormat {
+  if (bytes[0] === 0xff && bytes[1] === JPEG.SOI) return 'jpeg';
+  if (startsWith(bytes, 0, '\x89PNG\r\n\x1a\n')) return 'png';
+  if (startsWith(bytes, 0, 'RIFF') && startsWith(bytes, 8, 'WEBP')) return 'webp';
+  if (startsWith(bytes, 0, 'GIF8')) return 'gif';
+  if (startsWith(bytes, 0, 'BM')) return 'bmp';
+  if (startsWith(bytes, 0, 'II*\0') || startsWith(bytes, 0, 'MM\0*')) return 'tiff';
+  if (startsWith(bytes, 4, 'ftyp')) {
+    const brand = ascii(bytes, 8, 4);
+    return brand === 'avif' || brand === 'avis' ? 'avif' : 'heif';
   }
   return 'unknown';
 }
@@ -72,96 +93,110 @@ async function inflate(data: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
+// ---------- PNG ----------
+
+const PNG_SIGNATURE_LENGTH = 8;
+/** Length field + type + CRC around each chunk's data. */
+const PNG_CHUNK_OVERHEAD = 12;
+const XMP_PNG_KEYWORD = 'XML:com.adobe.xmp';
+
 interface PngChunk {
   type: string;
   data: Uint8Array;
 }
 
 /** PNG chunks in file order; stops at IEND or at a truncated chunk. */
-function* pngChunks(b: Uint8Array): Generator<PngChunk> {
-  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  let o = 8;
-  while (o + 12 <= b.length) {
-    const len = dv.getUint32(o);
-    const type = ascii(b, o + 4, 4);
-    const start = o + 8;
-    const end = start + len;
-    if (end > b.length) return;
-    yield { type, data: b.subarray(start, end) };
+function* pngChunks(bytes: Uint8Array): Generator<PngChunk> {
+  const view = viewOf(bytes);
+  let offset = PNG_SIGNATURE_LENGTH;
+  while (offset + PNG_CHUNK_OVERHEAD <= bytes.length) {
+    const type = ascii(bytes, offset + 4, 4);
+    const start = offset + 8;
+    const end = start + view.getUint32(offset);
+    if (end > bytes.length) return;
+    yield { type, data: bytes.subarray(start, end) };
     if (type === 'IEND') return;
-    o = end + 4; // skip CRC
+    offset = end + 4; // CRC
   }
 }
 
 /** tEXt: keyword \0 latin-1 text. */
 function readTextChunk(data: Uint8Array): TextChunk | undefined {
-  const z = data.indexOf(0);
-  if (z <= 0) return undefined;
-  return { keyword: ascii(data, 0, z), text: latin1.decode(data.subarray(z + 1)), chunk: 'tEXt' };
+  const keywordEnd = data.indexOf(0);
+  if (keywordEnd <= 0) return undefined;
+  return { keyword: ascii(data, 0, keywordEnd), text: latin1.decode(data.subarray(keywordEnd + 1)), chunk: 'tEXt' };
 }
 
 /** zTXt: keyword \0 method deflated-text. */
 async function readZtxtChunk(data: Uint8Array): Promise<TextChunk | undefined> {
-  const z = data.indexOf(0);
-  if (z <= 0) return undefined;
-  return { keyword: ascii(data, 0, z), text: utf8.decode(await inflate(data.subarray(z + 2))), chunk: 'zTXt' };
+  const keywordEnd = data.indexOf(0);
+  if (keywordEnd <= 0) return undefined;
+  const text = utf8.decode(await inflate(data.subarray(keywordEnd + 2)));
+  return { keyword: ascii(data, 0, keywordEnd), text, chunk: 'zTXt' };
 }
 
 /** iTXt: keyword \0 compressed method language \0 translated-keyword \0 utf-8 text. */
 async function readItxtChunk(data: Uint8Array): Promise<TextChunk | undefined> {
-  const z = data.indexOf(0);
-  if (z <= 0) return undefined;
-  const compressed = data[z + 1] === 1;
-  const languageEnd = data.indexOf(0, z + 3);
+  const keywordEnd = data.indexOf(0);
+  if (keywordEnd <= 0) return undefined;
+  const compressed = data[keywordEnd + 1] === 1;
+  const languageEnd = data.indexOf(0, keywordEnd + 3);
   const translatedEnd = data.indexOf(0, languageEnd + 1);
   const raw = data.subarray(translatedEnd + 1);
   const text = utf8.decode(compressed ? await inflate(raw) : raw);
-  return { keyword: ascii(data, 0, z), text, chunk: 'iTXt' };
+  return { keyword: ascii(data, 0, keywordEnd), text, chunk: 'iTXt' };
 }
 
-const PNG_FLAG_CHUNKS: Record<string, 'hasExif' | 'hasIcc' | 'hasC2pa'> = {
-  eXIf: 'hasExif',
-  iCCP: 'hasIcc',
-  caBX: 'hasC2pa',
+const PNG_TEXT_READERS: Record<string, (data: Uint8Array) => Promise<TextChunk | undefined> | TextChunk | undefined> = {
+  tEXt: readTextChunk,
+  zTXt: readZtxtChunk,
+  iTXt: readItxtChunk,
 };
 
-async function readPngText(chunk: PngChunk): Promise<TextChunk | undefined> {
-  if (chunk.type === 'tEXt') return readTextChunk(chunk.data);
-  if (chunk.type === 'zTXt') return readZtxtChunk(chunk.data);
-  if (chunk.type === 'iTXt') return readItxtChunk(chunk.data);
-  return undefined;
+const PNG_PRESENCE_CHUNKS: Record<string, PresenceFlag> = { eXIf: 'hasExif', iCCP: 'hasIcc', caBX: 'hasC2pa' };
+
+async function readPngChunk({ type, data }: PngChunk): Promise<Finding | undefined> {
+  const flag = PNG_PRESENCE_CHUNKS[type];
+  if (flag) return { kind: 'present', flag };
+  if (type === 'IHDR' && data.length >= 8) {
+    const view = viewOf(data);
+    return { kind: 'size', width: view.getUint32(0), height: view.getUint32(4) };
+  }
+  const text = await PNG_TEXT_READERS[type]?.(data);
+  if (!text) return undefined;
+  return text.keyword === XMP_PNG_KEYWORD ? { kind: 'xmp', text: text.text } : { kind: 'text', chunk: text };
 }
 
-async function readPngChunk(chunk: PngChunk, info: ContainerInfo) {
-  const flag = PNG_FLAG_CHUNKS[chunk.type];
-  if (flag) {
-    info[flag] = true;
-    return;
-  }
-  if (chunk.type === 'IHDR' && chunk.data.length >= 8) {
-    const dv = new DataView(chunk.data.buffer, chunk.data.byteOffset, chunk.data.byteLength);
-    info.width = dv.getUint32(0);
-    info.height = dv.getUint32(4);
-    return;
-  }
-  const text = await readPngText(chunk);
-  if (!text) return;
-  if (text.keyword === 'XML:com.adobe.xmp') info.xmp.push(text.text);
-  else info.textChunks.push(text);
-}
-
-async function parsePng(b: Uint8Array, info: ContainerInfo) {
+async function* parsePng(bytes: Uint8Array): AsyncGenerator<Finding> {
   const seen = new Set<string>();
-  for (const chunk of pngChunks(b)) {
+  for (const chunk of pngChunks(bytes)) {
     seen.add(chunk.type);
     try {
-      await readPngChunk(chunk, info);
+      const finding = await readPngChunk(chunk);
+      if (finding) yield finding;
     } catch {
-      info.notes.push(`Could not decode PNG ${chunk.type} chunk`);
+      yield { kind: 'note', text: `Could not decode PNG ${chunk.type} chunk` };
     }
   }
-  info.notes.push(`PNG chunks: ${[...seen].join(', ')}`);
+  yield { kind: 'note', text: `PNG chunks: ${[...seen].join(', ')}` };
 }
+
+// ---------- JPEG ----------
+
+/** JPEG marker codes (the byte after 0xFF). */
+const JPEG = {
+  SOI: 0xd8,
+  EOI: 0xd9,
+  SOS: 0xda,
+  TEM: 0x01,
+  APP0: 0xe0,
+  APP1: 0xe1,
+  APP2: 0xe2,
+  APP11: 0xeb,
+  APP13: 0xed,
+  COM: 0xfe,
+  FILL: 0xff,
+} as const;
 
 interface JpegSegment {
   marker: number;
@@ -170,31 +205,35 @@ interface JpegSegment {
   data: Uint8Array;
 }
 
-const isStandaloneMarker = (m: number) => m === 0xd8 || m === 0x01 || (m >= 0xd0 && m <= 0xd7);
+/** SOI, TEM and the restart markers RST0–RST7 have no length field. */
+const isStandaloneMarker = (marker: number) =>
+  marker === JPEG.SOI || marker === JPEG.TEM || (marker >= 0xd0 && marker <= 0xd7);
 /** Start-of-frame markers (SOF0–SOF15 except DHT, JPG and DAC) carry the image size. */
-const isStartOfFrame = (m: number) => m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc;
+const isStartOfFrame = (marker: number) =>
+  marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+const MIN_FRAME_HEADER = 7;
 
 /** JPEG marker segments up to the start of scan (image data follows, no more metadata). */
-function* jpegSegments(b: Uint8Array): Generator<JpegSegment> {
-  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  let o = 2;
-  while (o + 4 <= b.length && b[o] === 0xff) {
-    const marker = b[o + 1]!;
-    if (marker === 0xff) {
-      o++; // fill byte
+function* jpegSegments(bytes: Uint8Array): Generator<JpegSegment> {
+  const view = viewOf(bytes);
+  let offset = 2;
+  while (offset + 4 <= bytes.length && bytes[offset] === 0xff) {
+    const marker = bytes[offset + 1]!;
+    if (marker === JPEG.FILL) {
+      offset++;
       continue;
     }
     if (isStandaloneMarker(marker)) {
-      o += 2;
+      offset += 2;
       continue;
     }
-    if (marker === 0xd9) return;
-    const length = dv.getUint16(o + 2);
-    const end = o + 2 + length;
-    if (end > b.length) return;
-    yield { marker, length, data: b.subarray(o + 4, end) };
-    if (marker === 0xda) return;
-    o = end;
+    if (marker === JPEG.EOI) return;
+    const length = view.getUint16(offset + 2);
+    const end = offset + 2 + length;
+    if (end > bytes.length) return;
+    yield { marker, length, data: bytes.subarray(offset + 4, end) };
+    if (marker === JPEG.SOS) return;
+    offset = end;
   }
 }
 
@@ -203,97 +242,137 @@ const EXTENDED_XMP_SIGNATURE = 'http://ns.adobe.com/xmp/extension/\0';
 // signature + 32-byte GUID + 4-byte full length + 4-byte offset
 const EXTENDED_XMP_HEADER = EXTENDED_XMP_SIGNATURE.length + 32 + 8;
 
-function readApp1(seg: Uint8Array, info: ContainerInfo, extendedXmp: Uint8Array[]) {
-  if (startsWith(seg, 0, 'Exif\0')) info.hasExif = true;
-  else if (startsWith(seg, 0, XMP_SIGNATURE)) info.xmp.push(utf8.decode(seg.subarray(XMP_SIGNATURE.length)));
-  else if (startsWith(seg, 0, EXTENDED_XMP_SIGNATURE)) extendedXmp.push(seg.subarray(EXTENDED_XMP_HEADER));
+function readApp1(data: Uint8Array): Finding | undefined {
+  if (startsWith(data, 0, 'Exif\0')) return { kind: 'present', flag: 'hasExif' };
+  if (startsWith(data, 0, XMP_SIGNATURE))
+    return { kind: 'xmp', text: utf8.decode(data.subarray(XMP_SIGNATURE.length)) };
+  return undefined;
 }
 
-function readJpegSegment({ marker, length, data }: JpegSegment, info: ContainerInfo, extendedXmp: Uint8Array[]) {
-  if (marker === 0xe0 && startsWith(data, 0, 'JFIF')) info.notes.push('JFIF header');
-  else if (marker === 0xe1) readApp1(data, info, extendedXmp);
-  else if (marker === 0xe2 && startsWith(data, 0, 'ICC_PROFILE')) info.hasIcc = true;
-  else if (marker === 0xeb && indexOfBytes(data, 'c2pa') >= 0) info.hasC2pa = true;
-  else if (marker === 0xed && startsWith(data, 0, 'Photoshop 3.0')) info.hasIptc = true;
-  else if (marker === 0xfe) info.comments.push(utf8.decode(data).replace(/\0+$/, ''));
-  else if (isStartOfFrame(marker) && length >= 7) {
-    const dv = new DataView(data.buffer, data.byteOffset, data.byteLength);
-    info.height = dv.getUint16(1);
-    info.width = dv.getUint16(3);
-  }
+function readFrameSize(data: Uint8Array): Finding {
+  const view = viewOf(data);
+  return { kind: 'size', height: view.getUint16(1), width: view.getUint16(3) };
 }
 
-export function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
-  const joined = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let offset = 0;
-  for (const part of parts) {
-    joined.set(part, offset);
-    offset += part.length;
-  }
-  return joined;
+function readJpegSegment({ marker, length, data }: JpegSegment): Finding | undefined {
+  if (marker === JPEG.APP0 && startsWith(data, 0, 'JFIF')) return { kind: 'note', text: 'JFIF header' };
+  if (marker === JPEG.APP1) return readApp1(data);
+  if (marker === JPEG.APP2 && startsWith(data, 0, 'ICC_PROFILE')) return { kind: 'present', flag: 'hasIcc' };
+  if (marker === JPEG.APP11 && indexOfBytes(data, 'c2pa') >= 0) return { kind: 'present', flag: 'hasC2pa' };
+  if (marker === JPEG.APP13 && startsWith(data, 0, 'Photoshop 3.0')) return { kind: 'present', flag: 'hasIptc' };
+  if (marker === JPEG.COM) return { kind: 'comment', text: utf8.decode(data).replace(/\0+$/, '') };
+  if (isStartOfFrame(marker) && length >= MIN_FRAME_HEADER) return readFrameSize(data);
+  return undefined;
 }
 
-function parseJpeg(b: Uint8Array, info: ContainerInfo) {
+const isExtendedXmp = ({ marker, data }: JpegSegment) =>
+  marker === JPEG.APP1 && startsWith(data, 0, EXTENDED_XMP_SIGNATURE);
+
+function* parseJpeg(bytes: Uint8Array): Generator<Finding> {
   const extendedXmp: Uint8Array[] = [];
-  for (const segment of jpegSegments(b)) readJpegSegment(segment, info, extendedXmp);
-  if (extendedXmp.length) info.xmp.push(utf8.decode(concatBytes(extendedXmp)));
+  for (const segment of jpegSegments(bytes)) {
+    if (isExtendedXmp(segment)) extendedXmp.push(segment.data.subarray(EXTENDED_XMP_HEADER));
+    const finding = readJpegSegment(segment);
+    if (finding) yield finding;
+  }
+  if (extendedXmp.length) yield { kind: 'xmp', text: utf8.decode(concatBytes(extendedXmp)) };
 }
 
-function parseWebp(b: Uint8Array, info: ContainerInfo) {
-  const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  let o = 12;
+// ---------- WebP ----------
+
+const RIFF_HEADER_LENGTH = 12;
+const RIFF_CHUNK_HEADER = 8;
+const VP8_DIMENSION_MASK = 0x3fff;
+const VP8L_HEIGHT_SHIFT = 14;
+
+const uint24 = (data: Uint8Array, offset: number) =>
+  data[offset]! | (data[offset + 1]! << 8) | (data[offset + 2]! << 16);
+
+/** Canvas size of the extended (VP8X), lossy (VP8) and lossless (VP8L) formats. */
+const WEBP_SIZE_READERS: Record<string, { minLength: number; read: (data: Uint8Array) => Finding }> = {
+  VP8X: { minLength: 10, read: (data) => ({ kind: 'size', width: 1 + uint24(data, 4), height: 1 + uint24(data, 7) }) },
+  'VP8 ': {
+    minLength: 10,
+    read: (data) => ({
+      kind: 'size',
+      width: viewOf(data).getUint16(6, true) & VP8_DIMENSION_MASK,
+      height: viewOf(data).getUint16(8, true) & VP8_DIMENSION_MASK,
+    }),
+  },
+  VP8L: {
+    minLength: 5,
+    read: (data) => {
+      const bits = viewOf(data).getUint32(1, true);
+      return {
+        kind: 'size',
+        width: (bits & VP8_DIMENSION_MASK) + 1,
+        height: ((bits >> VP8L_HEIGHT_SHIFT) & VP8_DIMENSION_MASK) + 1,
+      };
+    },
+  },
+};
+
+const WEBP_PRESENCE_CHUNKS: Record<string, PresenceFlag> = { EXIF: 'hasExif', ICCP: 'hasIcc', C2PA: 'hasC2pa' };
+
+function readWebpChunk(type: string, data: Uint8Array): Finding | undefined {
+  const flag = WEBP_PRESENCE_CHUNKS[type];
+  if (flag) return { kind: 'present', flag };
+  if (type === 'XMP ') return { kind: 'xmp', text: utf8.decode(data) };
+  const size = WEBP_SIZE_READERS[type];
+  return size && data.length >= size.minLength ? size.read(data) : undefined;
+}
+
+function* parseWebp(bytes: Uint8Array): Generator<Finding> {
+  const view = viewOf(bytes);
   const seen: string[] = [];
-  while (o + 8 <= b.length) {
-    const type = ascii(b, o, 4);
-    const len = dv.getUint32(o + 4, true);
-    const start = o + 8;
-    const end = start + len;
-    if (end > b.length) break;
+  let offset = RIFF_HEADER_LENGTH;
+  while (offset + RIFF_CHUNK_HEADER <= bytes.length) {
+    const type = ascii(bytes, offset, 4);
+    const length = view.getUint32(offset + 4, true);
+    const start = offset + RIFF_CHUNK_HEADER;
+    const end = start + length;
+    if (end > bytes.length) break;
     seen.push(type.trim());
-    const data = b.subarray(start, end);
-    if (type === 'EXIF') info.hasExif = true;
-    else if (type === 'XMP ') info.xmp.push(utf8.decode(data));
-    else if (type === 'ICCP') info.hasIcc = true;
-    else if (type === 'C2PA') info.hasC2pa = true;
-    else if (type === 'VP8X' && len >= 10) {
-      info.width = 1 + (data[4]! | (data[5]! << 8) | (data[6]! << 16));
-      info.height = 1 + (data[7]! | (data[8]! << 8) | (data[9]! << 16));
-    } else if (type === 'VP8 ' && len >= 10) {
-      info.width = dv.getUint16(start + 6, true) & 0x3fff;
-      info.height = dv.getUint16(start + 8, true) & 0x3fff;
-    } else if (type === 'VP8L' && len >= 5) {
-      const bits = dv.getUint32(start + 1, true);
-      info.width = (bits & 0x3fff) + 1;
-      info.height = ((bits >> 14) & 0x3fff) + 1;
-    }
-    o = end + (len & 1);
+    const finding = readWebpChunk(type, bytes.subarray(start, end));
+    if (finding) yield finding;
+    offset = end + (length % 2); // chunks are padded to even length
   }
-  info.notes.push(`WebP chunks: ${seen.join(', ')}`);
+  yield { kind: 'note', text: `WebP chunks: ${seen.join(', ')}` };
 }
 
-/** Fallback for any format: look for raw XMP packets and JUMBF/C2PA boxes in the bytes. */
-function scanGeneric(b: Uint8Array, info: ContainerInfo) {
-  if (info.xmp.length === 0) {
-    let from = 0;
-    while (true) {
-      const s = indexOfBytes(b, '<x:xmpmeta', from);
-      if (s < 0) break;
-      const e = indexOfBytes(b, '</x:xmpmeta>', s);
-      if (e < 0) break;
-      info.xmp.push(utf8.decode(b.subarray(s, e + 12)));
-      from = e + 12;
-    }
-  }
-  if (!info.hasC2pa) {
-    const j = indexOfBytes(b, 'jumb');
-    if (j >= 0 && indexOfBytes(b, 'c2pa', j) >= 0) info.hasC2pa = true;
+// ---------- Any format ----------
+
+const XMP_OPEN = '<x:xmpmeta';
+const XMP_CLOSE = '</x:xmpmeta>';
+
+function* rawXmpPackets(bytes: Uint8Array): Generator<Finding> {
+  let from = 0;
+  while (true) {
+    const start = indexOfBytes(bytes, XMP_OPEN, from);
+    if (start < 0) return;
+    const close = indexOfBytes(bytes, XMP_CLOSE, start);
+    if (close < 0) return;
+    from = close + XMP_CLOSE.length;
+    yield { kind: 'xmp', text: utf8.decode(bytes.subarray(start, from)) };
   }
 }
 
-export async function parseContainer(input: ArrayBuffer | Uint8Array): Promise<ContainerInfo> {
-  const b = input instanceof Uint8Array ? input : new Uint8Array(input);
-  const info: ContainerInfo = {
-    format: detectFormat(b),
+const hasJumbfC2pa = (bytes: Uint8Array) => {
+  const jumbf = indexOfBytes(bytes, 'jumb');
+  return jumbf >= 0 && indexOfBytes(bytes, 'c2pa', jumbf) >= 0;
+};
+
+/** Fallback for any format: raw XMP packets and JUMBF/C2PA boxes the format parser did not find. */
+function* genericFindings(bytes: Uint8Array, found: ContainerInfo): Generator<Finding> {
+  if (found.xmp.length === 0) yield* rawXmpPackets(bytes);
+  if (!found.hasC2pa && hasJumbfC2pa(bytes)) yield { kind: 'present', flag: 'hasC2pa' };
+}
+
+// ---------- Assembly ----------
+
+function emptyInfo(format: ImageFormat): ContainerInfo {
+  return {
+    format,
     textChunks: [],
     xmp: [],
     comments: [],
@@ -303,13 +382,45 @@ export async function parseContainer(input: ArrayBuffer | Uint8Array): Promise<C
     hasIcc: false,
     notes: [],
   };
-  try {
-    if (info.format === 'png') await parsePng(b, info);
-    else if (info.format === 'jpeg') parseJpeg(b, info);
-    else if (info.format === 'webp') parseWebp(b, info);
-  } catch (e) {
-    info.notes.push(`Container parse error: ${(e as Error).message}`);
+}
+
+function withFinding(info: ContainerInfo, finding: Finding): ContainerInfo {
+  switch (finding.kind) {
+    case 'size':
+      return { ...info, width: finding.width, height: finding.height };
+    case 'xmp':
+      return { ...info, xmp: [...info.xmp, finding.text] };
+    case 'text':
+      return { ...info, textChunks: [...info.textChunks, finding.chunk] };
+    case 'comment':
+      return { ...info, comments: [...info.comments, finding.text] };
+    case 'present':
+      return { ...info, [finding.flag]: true };
+    case 'note':
+      return { ...info, notes: [...info.notes, finding.text] };
   }
-  scanGeneric(b, info);
-  return info;
+}
+
+const FORMAT_PARSERS: Partial<Record<ImageFormat, (bytes: Uint8Array) => AsyncIterable<Finding> | Iterable<Finding>>> =
+  { png: parsePng, jpeg: parseJpeg, webp: parseWebp };
+
+async function collectFindings(
+  info: ContainerInfo,
+  findings: AsyncIterable<Finding> | Iterable<Finding>
+): Promise<ContainerInfo> {
+  let result = info;
+  try {
+    for await (const finding of findings) result = withFinding(result, finding);
+  } catch (error) {
+    result = withFinding(result, { kind: 'note', text: `Container parse error: ${(error as Error).message}` });
+  }
+  return result;
+}
+
+export async function parseContainer(input: ArrayBuffer | Uint8Array): Promise<ContainerInfo> {
+  const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const format = detectFormat(bytes);
+  const parse = FORMAT_PARSERS[format];
+  const parsed = parse ? await collectFindings(emptyInfo(format), parse(bytes)) : emptyInfo(format);
+  return collectFindings(parsed, genericFindings(bytes, parsed));
 }

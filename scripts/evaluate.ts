@@ -15,22 +15,32 @@ import { RawImage } from '@huggingface/transformers';
 import { summarizeManifestStore } from '../src/lib/detect/c2pa-summary';
 import { analyzeMetadata } from '../src/lib/detect/metadata';
 import { MODELS, rawImageSource, runModel } from '../src/lib/detect/models';
-import type { C2paReport, ModelResult } from '../src/lib/detect/types';
+import type { C2paReport, ModelResult, Verdict } from '../src/lib/detect/types';
 import { computeVerdict } from '../src/lib/detect/verdict';
 
-const IMAGE = /\.(jpe?g|png|webp|avif|tiff?|bmp|gif)$/i;
+type Label = 'ai' | 'real';
 
-async function collect(p: string): Promise<string[]> {
-  const s = await stat(p);
-  if (!s.isDirectory()) return [p];
-  const entries = await readdir(p);
-  return entries
-    .filter((e) => IMAGE.test(e))
-    .sort()
-    .map((e) => path.join(p, e));
+interface Evaluation {
+  file: string;
+  models: ModelResult[];
+  verdict: Verdict;
 }
 
-initSync({ module: await Bun.file(require.resolve('@contentauth/c2pa-wasm/c2pa.wasm')).arrayBuffer() });
+const IMAGE = /\.(jpe?g|png|webp|avif|tiff?|bmp|gif)$/i;
+const AI_LABEL = /(^|[^a-z])(ai|fake|gen)([^a-z]|$)/;
+const REAL_LABEL = /(^|[^a-z])real([^a-z]|$)/;
+const AI_THRESHOLD = 0.5;
+const COLUMN = { file: 28, model: 12, verdict: 20, accuracy: 22, percent: 6 } as const;
+
+async function collectImages(target: string): Promise<string[]> {
+  const info = await stat(target);
+  if (!info.isDirectory()) return [target];
+  const entries = await readdir(target);
+  return entries
+    .filter((entry) => IMAGE.test(entry))
+    .sort()
+    .map((entry) => path.join(target, entry));
+}
 
 async function readC2pa(bytes: Uint8Array, mime: string): Promise<C2paReport | undefined> {
   try {
@@ -43,55 +53,83 @@ async function readC2pa(bytes: Uint8Array, mime: string): Promise<C2paReport | u
   }
 }
 
-const args = process.argv.slice(2);
-if (!args.length) {
-  console.error('usage: bun scripts/evaluate.ts <image-or-directory>...');
-  process.exit(1);
-}
-const files = (await Promise.all(args.map(collect))).flat();
-
-const label = (f: string) => {
-  const name = path.basename(f).toLowerCase();
-  if (/(^|[^a-z])(ai|fake|gen)([^a-z]|$)/.test(name)) return 'ai';
-  if (/(^|[^a-z])real([^a-z]|$)/.test(name)) return 'real';
+function labelOf(file: string): Label | undefined {
+  const name = path.basename(file).toLowerCase();
+  if (AI_LABEL.test(name)) return 'ai';
+  if (REAL_LABEL.test(name)) return 'real';
   return undefined;
-};
+}
 
-const correct: Record<string, number> = {};
-let labelled = 0;
-const pct = (x: number) => `${(x * 100).toFixed(1)}%`.padStart(6);
-
-console.log(
-  ['file'.padEnd(28), ...MODELS.map((m) => m.id.slice(0, 12).padStart(12)), 'verdict'.padStart(20), 'score'].join(' ')
-);
-for (const f of files) {
-  const bytes = await Bun.file(f).bytes();
-  const mime = Bun.file(f).type;
+async function evaluate(file: string): Promise<Evaluation> {
+  const bytes = await Bun.file(file).bytes();
   const metadata = await analyzeMetadata(bytes);
-  const c2pa = await readC2pa(bytes, mime);
-  const image = rawImageSource(await RawImage.read(f));
+  const c2pa = await readC2pa(bytes, Bun.file(file).type);
+  const image = rawImageSource(await RawImage.read(file));
   const models: ModelResult[] = [];
-  for (const m of MODELS) models.push(await runModel(m, image, 'cpu'));
-  const v = computeVerdict({ metadata, c2pa, models });
+  for (const model of MODELS) models.push(await runModel(model, image, { device: 'cpu' }));
+  return { file, models, verdict: computeVerdict({ metadata, c2pa, models }) };
+}
 
-  const truth = label(f);
-  if (truth) {
-    labelled++;
-    const isAi = (p: number) => p >= 0.5;
-    for (const r of models) correct[r.id] = (correct[r.id] ?? 0) + Number(isAi(r.pAI) === (truth === 'ai'));
-    correct.verdict = (correct.verdict ?? 0) + Number(isAi(v.score) === (truth === 'ai'));
+const percent = (fraction: number) => `${(fraction * 100).toFixed(1)}%`.padStart(COLUMN.percent);
+
+const isCorrect = (score: number, label: Label) => score >= AI_THRESHOLD === (label === 'ai');
+
+function headerRow(): string {
+  return [
+    'file'.padEnd(COLUMN.file),
+    ...MODELS.map((model) => model.id.slice(0, COLUMN.model).padStart(COLUMN.model)),
+    'verdict'.padStart(COLUMN.verdict),
+    'score',
+  ].join(' ');
+}
+
+function resultRow({ file, models, verdict }: Evaluation): string {
+  return [
+    path.basename(file).slice(0, COLUMN.file).padEnd(COLUMN.file),
+    ...models.map((result) => percent(result.pAI).padStart(COLUMN.model)),
+    verdict.kind.padStart(COLUMN.verdict),
+    percent(verdict.score),
+  ].join(' ');
+}
+
+/** Number of correct answers per detector id, plus "verdict" for the final result. */
+function countCorrect(evaluations: readonly Evaluation[]): Map<string, number> {
+  const correct = new Map<string, number>();
+  const add = (key: string, score: number, label: Label) =>
+    correct.set(key, (correct.get(key) ?? 0) + Number(isCorrect(score, label)));
+  for (const { file, models, verdict } of evaluations) {
+    const label = labelOf(file);
+    if (!label) continue;
+    for (const result of models) add(result.id, result.pAI, label);
+    add('verdict', verdict.score, label);
   }
-  console.log(
-    [
-      path.basename(f).slice(0, 28).padEnd(28),
-      ...models.map((r) => pct(r.pAI).padStart(12)),
-      v.kind.padStart(20),
-      pct(v.score),
-    ].join(' ')
-  );
+  return correct;
 }
 
-if (labelled) {
+function printAccuracy(evaluations: readonly Evaluation[]): void {
+  const labelled = evaluations.filter(({ file }) => labelOf(file)).length;
+  if (!labelled) return;
   console.log(`\nAccuracy on ${labelled} labelled files:`);
-  for (const [k, n] of Object.entries(correct)) console.log(`  ${k.padEnd(22)} ${pct(n / labelled)}`);
+  for (const [key, count] of countCorrect(evaluations)) {
+    console.log(`  ${key.padEnd(COLUMN.accuracy)} ${percent(count / labelled)}`);
+  }
 }
+
+async function main(targets: readonly string[]): Promise<void> {
+  if (!targets.length) {
+    console.error('usage: bun scripts/evaluate.ts <image-or-directory>...');
+    process.exit(1);
+  }
+  initSync({ module: await Bun.file(require.resolve('@contentauth/c2pa-wasm/c2pa.wasm')).arrayBuffer() });
+  const files = (await Promise.all(targets.map(collectImages))).flat();
+  const evaluations: Evaluation[] = [];
+  console.log(headerRow());
+  for (const file of files) {
+    const evaluation = await evaluate(file);
+    console.log(resultRow(evaluation));
+    evaluations.push(evaluation);
+  }
+  printAccuracy(evaluations);
+}
+
+await main(process.argv.slice(2));

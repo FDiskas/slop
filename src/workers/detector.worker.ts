@@ -8,13 +8,12 @@
 import { env, RawImage } from '@huggingface/transformers';
 import { computeForensics, sampleCanvas } from '../lib/detect/forensics-render';
 import { MODELS } from '../lib/detect/model-info';
-import { type ImageSource, loadModel, type ProgressFn, runModel } from '../lib/detect/models';
+import { type ImageSource, loadModel, type ModelRuntime, type ProgressFn, runModel } from '../lib/detect/models';
 import { ortWasmPaths } from '../lib/detect/ort-assets';
 import type { WorkerRequest, WorkerResponse } from '../lib/detect/protocol';
 
 declare const self: DedicatedWorkerGlobalScope;
 
-const DEVICE = 'wasm';
 const MAX_THREADS = 4;
 const UNDECODABLE =
   'This browser cannot decode the image (e.g. HEIC outside Safari). Convert it to JPEG or PNG for pixel analysis.';
@@ -25,7 +24,8 @@ function configureRuntime() {
   const onnx = env.backends.onnx as { wasm?: Record<string, unknown>; versions?: { web?: string } } | undefined;
   const wasm = onnx?.wasm;
   if (!wasm) return;
-  wasm.wasmPaths = ortWasmPaths(self.location.href, navigator.userAgent, 'gpu' in navigator, onnx.versions?.web ?? '');
+  const browser = { userAgent: navigator.userAgent, hasWebGpu: 'gpu' in navigator };
+  wasm.wasmPaths = ortWasmPaths(self.location.href, browser, onnx.versions?.web ?? '');
   // Threads need cross-origin isolation (COOP/COEP headers, see nginx.conf).
   wasm.numThreads = self.crossOriginIsolated ? Math.min(MAX_THREADS, navigator.hardwareConcurrency || 1) : 1;
 }
@@ -35,6 +35,7 @@ configureRuntime();
 const post = (message: WorkerResponse) => self.postMessage(message);
 const errorMessage = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const reportProgress: ProgressFn = (modelId, loaded, total) => post({ type: 'progress', modelId, loaded, total });
+const RUNTIME: ModelRuntime = { device: 'wasm', onProgress: reportProgress };
 
 /** Lets each detector sample the image at exactly its input size, using the browser's high-quality resampler. */
 function bitmapSource(bitmap: ImageBitmap): ImageSource {
@@ -48,7 +49,7 @@ function bitmapSource(bitmap: ImageBitmap): ImageSource {
         resizeQuality: 'high',
       });
       try {
-        const { pixels } = sampleCanvas(small, [0, 0, width, height], [width, height]);
+        const { pixels } = sampleCanvas(small, { x: 0, y: 0, width, height }, { width, height });
         return new RawImage(pixels.data, width, height, 4);
       } finally {
         small.close();
@@ -69,7 +70,7 @@ async function runDetectors(id: number, bitmap: ImageBitmap) {
   const source = bitmapSource(bitmap);
   for (const model of MODELS) {
     try {
-      const result = await runModel(model, source, DEVICE, reportProgress);
+      const result = await runModel(model, source, RUNTIME);
       post({ type: 'model', id, modelId: model.id, pAI: result.pAI, ms: result.ms });
     } catch (e) {
       post({ type: 'model-error', id, modelId: model.id, message: errorMessage(e) });
@@ -98,7 +99,7 @@ async function analyze(id: number, file: Blob) {
 
 async function preload() {
   try {
-    for (const model of MODELS) await loadModel(model, DEVICE, reportProgress);
+    for (const model of MODELS) await loadModel(model, RUNTIME);
     post({ type: 'preloaded', ok: true });
   } catch (e) {
     post({ type: 'preloaded', ok: false, message: errorMessage(e) });

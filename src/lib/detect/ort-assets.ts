@@ -12,11 +12,20 @@ const LEGACY = 'ort-wasm-simd-threaded';
 
 export const ORT_FILES = [`${MODERN}.mjs`, `${MODERN}.wasm`, `${LEGACY}.mjs`, `${LEGACY}.wasm`] as const;
 
+/** What the ONNX Runtime build choice depends on. */
+export interface BrowserTraits {
+  userAgent: string;
+  hasWebGpu: boolean;
+}
+
+/** First Safari version with the JSPI/asyncify support the modern build needs. */
+const FIRST_MODERN_SAFARI = 26;
+
 /** Mirrors transformers.js' own choice of ONNX Runtime build. */
-export function ortVariant(userAgent: string, hasWebGpu: boolean): string {
+export function ortVariant({ userAgent, hasWebGpu }: BrowserTraits): string {
   const safari = /Version\/(\d+)[\d.]*.*Safari/.exec(userAgent);
   const isChromium = /Chrome|Chromium|Edg\//.test(userAgent);
-  const legacySafari = !isChromium && safari != null && Number(safari[1]) < 26;
+  const legacySafari = !isChromium && safari != null && Number(safari[1]) < FIRST_MODERN_SAFARI;
   return legacySafari && !hasWebGpu ? LEGACY : MODERN;
 }
 
@@ -25,8 +34,8 @@ export function ortVariant(userAgent: string, hasWebGpu: boolean): string {
  * caches these files by URL and never revalidates them, so the runtime version
  * is part of the URL: an upgrade can never pair a stale cached .wasm with new glue code.
  */
-export function ortWasmPaths(base: string, userAgent: string, hasWebGpu: boolean, version: string) {
-  const name = ortVariant(userAgent, hasWebGpu);
+export function ortWasmPaths(base: string, browser: BrowserTraits, version: string) {
+  const name = ortVariant(browser);
   const url = (file: string) => {
     const href = new URL(`${ORT_DIR}${file}`, base);
     if (version) href.searchParams.set('v', version);

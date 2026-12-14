@@ -1,1 +1,1 @@
-- [bun-test-gotchas](bun-test-gotchas.md) — don't name a script `check`; transformers.js must load before happy-dom in test preload. tags: bun, scripts, happy-dom
+- [bun-test-gotchas](bun-test-gotchas.md) — don't name a script `check`; transformers.js must load before happy-dom in test preload; TS 7 has no JS AST API. tags: bun, scripts, happy-dom, typescript

@@ -1,3 +1,4 @@
+import type { TextChunk } from '../container';
 import { DIGITAL_SOURCE_TYPES, findDigitalSourceTypes, matchGenerators } from '../generators';
 import type { Signal, SignalSource, Strength } from '../types';
 import type { MetadataContext } from './context';
@@ -89,40 +90,54 @@ interface ToolField {
   identifiesTool: boolean;
 }
 
+/** Longest PNG text searched for generator names. */
+const MAX_CHUNK_TEXT = 5000;
 const TOOL_CHUNK_KEYWORDS = /^(software|source|generator|author|title|comment)$/i;
+
+type FieldFactory = (name: string, value: unknown, source: SignalSource) => ToolField;
+
+/** A field that names the producing software. */
+const toolField: FieldFactory = (name, value, source) => ({
+  name,
+  value: stringifyValue(value),
+  source,
+  identifiesTool: true,
+});
+
+/** Free text, such as a caption, that may mention a tool in passing. */
+const textField: FieldFactory = (name, value, source) => ({ ...toolField(name, value, source), identifiesTool: false });
+
+const pngTextField = (chunk: TextChunk) =>
+  (TOOL_CHUNK_KEYWORDS.test(chunk.keyword) ? toolField : textField)(
+    `PNG ${chunk.keyword}`,
+    chunk.text.slice(0, MAX_CHUNK_TEXT),
+    'png'
+  );
 
 export function toolFields({ camera, exif, xmpProps, userComment, container }: MetadataContext): ToolField[] {
   const iptc = exif.iptc ?? {};
-  const field = (name: string, value: unknown, source: SignalSource, identifiesTool: boolean): ToolField => ({
-    name,
-    value: stringifyValue(value),
-    source,
-    identifiesTool,
-  });
   return [
-    field('EXIF Software', camera.Software, 'exif', true),
-    field('EXIF Make', camera.Make, 'exif', true),
-    field('EXIF Model', camera.Model, 'exif', true),
-    field('EXIF Artist', camera.Artist, 'exif', false),
-    field('EXIF ImageDescription', camera.ImageDescription, 'exif', false),
-    field('EXIF UserComment', userComment, 'exif', false),
-    field('EXIF Copyright', camera.Copyright, 'exif', false),
-    field('IPTC Credit', iptc.Credit, 'iptc', true),
-    field('IPTC Byline', iptc.Byline, 'iptc', false),
-    field('IPTC Caption', iptc.Caption, 'iptc', false),
-    field('IPTC Source', iptc.Source, 'iptc', false),
-    field('XMP CreatorTool', xmpProps['xmp:CreatorTool'], 'xmp', true),
-    field('XMP Software', xmpProps['tiff:Software'], 'xmp', true),
-    field('XMP History', xmpProps['stEvt:softwareAgent'], 'xmp', true),
-    field('XMP Credit', xmpProps['photoshop:Credit'], 'xmp', true),
-    field('XMP Creator', xmpProps['dc:creator'], 'xmp', false),
-    field('XMP Description', xmpProps['dc:description'], 'xmp', false),
-    field('XMP Title', xmpProps['dc:title'], 'xmp', false),
-    ...container.textChunks.map((c) =>
-      field(`PNG ${c.keyword}`, c.text.slice(0, 5000), 'png', TOOL_CHUNK_KEYWORDS.test(c.keyword))
-    ),
-    ...container.comments.map((c) => field('JPEG comment', c, 'jpeg', false)),
-  ].filter((f) => f.value);
+    toolField('EXIF Software', camera.Software, 'exif'),
+    toolField('EXIF Make', camera.Make, 'exif'),
+    toolField('EXIF Model', camera.Model, 'exif'),
+    textField('EXIF Artist', camera.Artist, 'exif'),
+    textField('EXIF ImageDescription', camera.ImageDescription, 'exif'),
+    textField('EXIF UserComment', userComment, 'exif'),
+    textField('EXIF Copyright', camera.Copyright, 'exif'),
+    toolField('IPTC Credit', iptc.Credit, 'iptc'),
+    textField('IPTC Byline', iptc.Byline, 'iptc'),
+    textField('IPTC Caption', iptc.Caption, 'iptc'),
+    textField('IPTC Source', iptc.Source, 'iptc'),
+    toolField('XMP CreatorTool', xmpProps['xmp:CreatorTool'], 'xmp'),
+    toolField('XMP Software', xmpProps['tiff:Software'], 'xmp'),
+    toolField('XMP History', xmpProps['stEvt:softwareAgent'], 'xmp'),
+    toolField('XMP Credit', xmpProps['photoshop:Credit'], 'xmp'),
+    textField('XMP Creator', xmpProps['dc:creator'], 'xmp'),
+    textField('XMP Description', xmpProps['dc:description'], 'xmp'),
+    textField('XMP Title', xmpProps['dc:title'], 'xmp'),
+    ...container.textChunks.map(pngTextField),
+    ...container.comments.map((comment) => textField('JPEG comment', comment, 'jpeg')),
+  ].filter((field) => field.value);
 }
 
 /** Generator names in fields that identify software (strong) or in free text (moderate). */

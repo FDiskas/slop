@@ -18,6 +18,6 @@ export type WorkerResponse =
 
 export type RunMessage = Extract<WorkerResponse, { id: number }>;
 
-export function isRunMessage(m: WorkerResponse): m is RunMessage {
-  return 'id' in m;
+export function isRunMessage(message: WorkerResponse): message is RunMessage {
+  return 'id' in message;
 }

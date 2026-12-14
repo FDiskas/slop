@@ -28,10 +28,15 @@ function setup() {
 const blob = new Blob(['x']);
 
 describe('protocol', () => {
-  test('run messages carry an id', () => {
+  test('a message with an id belongs to a run', () => {
     expect(isRunMessage({ type: 'done', id: 1 })).toBe(true);
-    expect(isRunMessage({ type: 'progress', modelId: 'm', loaded: 0, total: 1 })).toBe(false);
-    expect(isRunMessage({ type: 'preloaded', ok: true })).toBe(false);
+  });
+
+  test.each<WorkerResponse>([
+    { type: 'progress', modelId: 'm', loaded: 0, total: 1 },
+    { type: 'preloaded', ok: true },
+  ])('a $type message does not belong to a run', (message) => {
+    expect(isRunMessage(message)).toBe(false);
   });
 });
 

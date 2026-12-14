@@ -22,11 +22,11 @@ export class DetectorClient {
   private get instance(): Worker {
     if (!this.worker) {
       const worker = this.createWorker();
-      worker.onmessage = (e: MessageEvent<WorkerResponse>) => {
-        for (const listener of this.listeners) listener(e.data);
+      worker.onmessage = (event: MessageEvent<WorkerResponse>) => {
+        for (const listener of this.listeners) listener(event.data);
       };
-      worker.onerror = (e) => {
-        console.error('Detector worker failed', e);
+      worker.onerror = (event) => {
+        console.error('Detector worker failed', event);
         this.worker = null;
       };
       this.worker = worker;
@@ -41,9 +41,9 @@ export class DetectorClient {
   /** Analyses `file`; `onMessage` receives this run's messages plus model download progress. Returns an unsubscribe function. */
   analyze(file: Blob, onMessage: Listener): () => void {
     const id = this.nextId++;
-    const listener: Listener = (m) => {
-      if (m.type === 'progress' || (isRunMessage(m) && m.id === id)) onMessage(m);
-      if (m.type === 'done' && m.id === id) this.listeners.delete(listener);
+    const listener: Listener = (message) => {
+      if (message.type === 'progress' || (isRunMessage(message) && message.id === id)) onMessage(message);
+      if (message.type === 'done' && message.id === id) this.listeners.delete(listener);
     };
     this.listeners.add(listener);
     this.send({ type: 'analyze', id, file });
@@ -51,14 +51,14 @@ export class DetectorClient {
   }
 
   /** Downloads every model; resolves when the worker reports back. */
-  preload(onProgress?: (m: Extract<WorkerResponse, { type: 'progress' }>) => void): Promise<void> {
+  preload(onProgress?: (message: Extract<WorkerResponse, { type: 'progress' }>) => void): Promise<void> {
     return new Promise((resolve, reject) => {
-      const listener: Listener = (m) => {
-        if (m.type === 'progress') onProgress?.(m);
-        if (m.type !== 'preloaded') return;
+      const listener: Listener = (message) => {
+        if (message.type === 'progress') onProgress?.(message);
+        if (message.type !== 'preloaded') return;
         this.listeners.delete(listener);
-        if (m.ok) resolve();
-        else reject(new Error(m.message ?? 'Model download failed'));
+        if (message.ok) resolve();
+        else reject(new Error(message.message ?? 'Model download failed'));
       };
       this.listeners.add(listener);
       this.send({ type: 'preload' });
