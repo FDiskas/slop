@@ -1,0 +1,13 @@
+{
+  "extraKnownMarketplaces": {
+    "coders": {
+      "source": {
+        "source": "github",
+        "repo": "FDiskas/claude-plugin"
+      }
+    }
+  },
+  "enabledPlugins": {
+    "coders@coders": true
+  }
+}
